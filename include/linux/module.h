@@ -628,9 +628,9 @@ bool __is_module_percpu_address(unsigned long addr, unsigned long *can_addr);
 bool is_module_percpu_address(unsigned long addr);
 bool is_module_text_address(unsigned long addr);
 
-static inline bool within_module_mem_type(unsigned long addr,
-					  const struct module *mod,
-					  enum mod_mem_type type)
+static __always_inline bool within_module_mem_type(unsigned long addr,
+						   const struct module *mod,
+						   enum mod_mem_type type)
 {
 	unsigned long base, size;
 
