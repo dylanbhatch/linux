@@ -8,6 +8,7 @@
 
 #include <linux/completion.h>
 #include <linux/cpumask.h>
+#include <linux/irqflags.h>
 #include <linux/kernel.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
@@ -16,6 +17,8 @@
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/smp.h>
+#include <linux/tracepoint.h>
+#include <trace/events/sched.h>
 
 static int target_cpu = -1;
 module_param(target_cpu, int, 0444);
@@ -29,6 +32,27 @@ static struct task_struct *cond_resched_tsk;
 static struct proc_dir_entry *proc_entry;
 static DECLARE_COMPLETION(spinner_started);
 static bool stop_spin;
+
+static void check_need_resched_tp(void *data, struct task_struct *tsk,
+				  int cpu, int tif)
+{
+	int actual_cpu = task_cpu(tsk);
+	bool irqs_off = irqs_disabled();
+
+	if (cpu != actual_cpu || !irqs_off)
+		pr_warn("sched_set_need_resched_tp: caller_cpu=%d target=%s task_cpu=%d reported_cpu=%d irqs_disabled=%d\n",
+			raw_smp_processor_id(), tsk->comm, actual_cpu, cpu,
+			irqs_off);
+}
+
+static void unregister_need_resched_tp(void)
+{
+	if (!IS_ENABLED(CONFIG_TRACEPOINTS))
+		return;
+
+	unregister_trace_sched_set_need_resched_tp(check_need_resched_tp, NULL);
+	tracepoint_synchronize_unregister();
+}
 
 static void spin_until_patched(void)
 {
@@ -98,32 +122,47 @@ static const struct proc_ops user_spin_ops = {
 
 static int __init test_klp_cond_resched_init(void)
 {
+	int ret;
+
 	if (target_cpu < 0)
 		target_cpu = cpumask_last(cpu_online_mask);
 	if ((unsigned int)target_cpu >= nr_cpu_ids || !cpu_online(target_cpu))
 		return -EINVAL;
 
+	if (IS_ENABLED(CONFIG_TRACEPOINTS)) {
+		ret = register_trace_sched_set_need_resched_tp(
+			check_need_resched_tp, NULL);
+		if (ret)
+			return ret;
+	}
+
 	proc_entry = proc_create("test_klp_cond_resched", 0600, NULL,
 				 &user_spin_ops);
-	if (!proc_entry)
-		return -ENOMEM;
+	if (!proc_entry) {
+		ret = -ENOMEM;
+		goto err_tp;
+	}
 
 	if (spawn_kthread) {
 		cond_resched_tsk = kthread_create_on_cpu(cond_resched_kthread_fn,
 							 NULL, target_cpu,
 							 "klp_cond_resched/%u");
 		if (IS_ERR(cond_resched_tsk)) {
-			int ret = PTR_ERR(cond_resched_tsk);
-
+			ret = PTR_ERR(cond_resched_tsk);
 			cond_resched_tsk = NULL;
-			proc_remove(proc_entry);
-			return ret;
+			goto err_proc;
 		}
 		wake_up_process(cond_resched_tsk);
 		wait_for_completion(&spinner_started);
 	}
 
 	return 0;
+
+err_proc:
+	proc_remove(proc_entry);
+err_tp:
+	unregister_need_resched_tp();
+	return ret;
 }
 
 static void __exit test_klp_cond_resched_exit(void)
@@ -132,6 +171,7 @@ static void __exit test_klp_cond_resched_exit(void)
 	if (cond_resched_tsk)
 		kthread_stop(cond_resched_tsk);
 	proc_remove(proc_entry);
+	unregister_need_resched_tp();
 	pr_info("stopped\n");
 }
 
